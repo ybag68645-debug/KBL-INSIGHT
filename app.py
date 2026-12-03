@@ -59,6 +59,53 @@ def get_news():
             result.append((item.findtext('title','기사'),link,item.findtext('pubDate',''),item.findtext('source','')))
     return result
 
+@st.cache_data(ttl=600, show_spinner=False)
+def live_schedule():
+    from sportsdataverse.basketball.kbl import kbl_schedule
+    d = kbl_schedule(season=2027, return_as_pandas=True)
+    d = d.loc[d['season_category_name'].eq('정규시즌')].copy()
+    home = d['home_team_code'].astype(str).str.zfill(2).eq('70')
+    away = d['away_team_code'].astype(str).str.zfill(2).eq('70')
+    d = d.loc[home | away].copy()
+    home = home.loc[d.index]
+    ended = d['is_ended'].astype(str).str.lower().isin(['1','1.0','true'])
+    hs = pd.to_numeric(d['home_score'], errors='coerce')
+    aws = pd.to_numeric(d['away_score'], errors='coerce')
+    ended = ended & hs.notna() & aws.notna()
+    own = hs.where(home, aws)
+    other = aws.where(home, hs)
+    result = pd.Series('예정', index=d.index)
+    result.loc[ended & (own > other)] = '승'
+    result.loc[ended & (own < other)] = '패'
+    result.loc[ended & (own == other)] = '결과 확인 필요'
+    scores = pd.Series('—', index=d.index)
+    scores.loc[ended] = own.loc[ended].astype(int).astype(str) + ' : ' + other.loc[ended].astype(int).astype(str)
+    out = pd.DataFrame({'날짜':pd.to_datetime(d['game_date']).dt.strftime('%Y-%m-%d'), '상대팀':d['away_team_name'].where(home,d['home_team_name']), '경기장':home.map({True:'홈',False:'원정'}), '스코어 (정관장 : 상대)':scores, '결과':result})
+    return out.sort_values('날짜').reset_index(drop=True)
+
+@st.cache_data(ttl=600, show_spinner=False)
+def live_standings():
+    from sportsdataverse.basketball.kbl import kbl_standings
+    d = kbl_standings(season=2027, return_as_pandas=True)
+    cols = {'rank':'순위','team_name':'팀','wins':'승','losses':'패','win_diff':'승차','conti_win':'연승','conti_loss':'연패'}
+    out = d[list(cols)].rename(columns=cols).copy()
+    out['승률'] = (100*out['승']/(out['승']+out['패']).replace(0,float('nan'))).round(1)
+    return out[['순위','팀','승','패','승률','승차','연승','연패']].sort_values('순위').reset_index(drop=True)
+
+def live_or_csv(loader, filename, required):
+    try:
+        d = loader()
+        if d.empty: raise ValueError('조회 결과 없음')
+        st.caption('출처: KBL 공개 경기 기록 · 방문 시 조회, 10분 캐시')
+        return d
+    except Exception as e:
+        st.warning('KBL 자동 조회 실패. 기존 분석 기능은 계속 이용할 수 있습니다.')
+        with st.expander('조회 오류 상세'):
+            st.write(str(e))
+        d = load_optional(filename, required)
+        if d is not None: st.caption('백업 CSV 기준 · 최신 기록이 아닐 수 있습니다.')
+        return d
+
 with st.sidebar:
     st.title('🏀 KBL INSIGHT')
     st.caption('RED BOOSTERS · 비공식 팬 분석 프로젝트')
@@ -85,28 +132,35 @@ if page=='홈':
             st.markdown('🏀 **마스코트 · 레드부**')
             st.markdown('[공식 구단 디자인 확인](https://kgc.kbl.or.kr/team/emblem)')
             st.caption('사용 허가를 받은 mascot.png 및 emblem.png를 app.py 옆에 두면 표시됩니다.')
-    rank=load_optional('standings.csv',['팀','순위','승','패'])
+    rank=live_or_csv(live_standings,'standings.csv',['팀','순위','승','패'])
     if rank is not None:
         r=rank[rank['팀'].astype(str).str.contains('정관장')]
         if not r.empty:
-            r=r.iloc[0]; c=st.columns(3)
+            r=r.iloc[0]; c=st.columns(4)
             c[0].metric('순위',r['순위']); c[1].metric('승',r['승']); c[2].metric('패',r['패'])
-            st.caption('업로드된 standings.csv 기준 · 실시간 순위 아님')
+            total = float(r['승']) + float(r['패'])
+            c[3].metric('승률', f"{100*float(r['승'])/total:.1f}%" if total else '—')
     else: st.info('시즌 순위와 성적은 공식 홈페이지 또는 팀 기록 페이지에서 확인할 수 있습니다.')
     st.link_button('팀 기록 · 일정 · 선수 스탯',STATS)
 
 elif page=='경기 일정':
     st.header('경기 일정 및 결과')
-    d=load_optional('schedule.csv',['날짜','상대팀','경기장'])
-    if d is not None: st.dataframe(d,hide_index=True,use_container_width=True)
+    d=live_or_csv(live_schedule,'schedule.csv',['날짜','상대팀','경기장'])
+    if d is not None:
+        if '결과' in d:
+            choice=st.radio('경기 구분',['전체','종료 경기','예정 경기'],horizontal=True)
+            if choice=='종료 경기': d=d[d['결과'].isin(['승','패'])]
+            elif choice=='예정 경기': d=d[d['결과'].eq('예정')]
+        st.dataframe(d,hide_index=True,use_container_width=True)
     else: st.info('일정 CSV가 아직 연결되지 않았습니다.')
     st.link_button('구단 공식 경기 일정 확인',OFFICIAL)
     st.link_button('전체 일정 및 결과 확인',STATS)
 
 elif page=='팀 순위':
     st.header('KBL 팀 순위')
-    d=load_optional('standings.csv',['팀','순위','승','패'])
-    if d is not None: st.dataframe(d.sort_values('순위'),hide_index=True,use_container_width=True)
+    d=live_or_csv(live_standings,'standings.csv',['팀','순위','승','패'])
+    if d is not None:
+        st.dataframe(d.sort_values('순위').style.apply(lambda r: ['background-color: #ffe6eb; color: #851024; font-weight: bold' if '정관장' in str(r['팀']) else '' for _ in r],axis=1),hide_index=True,use_container_width=True)
     else: st.info('순위 CSV가 아직 연결되지 않았습니다.')
     st.link_button('KBL 공식 홈페이지', 'https://www.kbl.or.kr/')
     st.link_button('팀 순위 확인',STATS)
