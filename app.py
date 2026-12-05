@@ -1,246 +1,1306 @@
-from pathlib import Path
-from urllib.parse import quote, urlparse
-from urllib.request import urlopen, Request
-import xml.etree.ElementTree as ET
-import pandas as pd
 import streamlit as st
-import plotly.graph_objects as go
+import pandas as pd
+from pathlib import Path
+import requests
+from datetime import datetime, timedelta, timezone
 
-st.set_page_config(page_title='KBL INSIGHT | RED BOOSTERS', page_icon='🏀', layout='wide')
-HERE = Path(__file__).resolve().parent
-RED = '#B5122B'
-OFFICIAL = 'https://kgc.kbl.or.kr/'
-STATS = 'https://statgg.com/ko/kbl/teams/70'
-PRED_FILE = HERE / 'KBL_정관장_승리확률.csv'
-RECENT_FILE = HERE / 'KBL_최근5경기_팀별평균.csv'
-st.markdown('''<style>
-.stApp {background:#fff; color:#20212a;}
-[data-testid="stSidebar"] {background:#f8f1f2;}
-[data-testid="stMetric"] {background:#fff5f6;border:1px solid #f0d3d8;border-radius:12px;padding:16px;}
-h1,h2,h3 {letter-spacing:-.035em;color:#20212a;}
-.hero {background:linear-gradient(115deg,#850c20,#c41735);color:white;padding:32px;border-radius:18px;margin-bottom:20px;}
-.hero h1 {color:white;font-size:2.5rem;margin:0;}.hero p {color:#ffe5e8;margin:8px 0;}
-</style>''', unsafe_allow_html=True)
+# 1. 홈페이지 기본 설정
+st.set_page_config(
+    page_title="KBL INSIGHT | 안양 정관장",
+    page_icon="🏀",
+    layout="wide"
+)
 
-TEAM_CODES = {'수원 KT':'06','울산 현대모비스':'10','원주 DB':'16','서울 삼성':'35','창원 LG':'50','서울 SK':'55','부산 KCC':'60','대구 한국가스공사':'64','고양 소노':'66','안양 정관장':'70'}
-METRICS = {'efg_rt':'eFG%','tov_rt':'TOV%','oreb_rt':'OREB%','dreb_rt':'DREB%','offrtg':'OFFRTG','defrtg':'DEFRTG'}
+BASE = Path(__file__).resolve().parent
+RESULT = BASE / "KBL_results"
 
-def read_csv(source, required=(), **kwargs):
-    df = pd.read_csv(source, encoding='utf-8-sig', **kwargs)
-    missing = set(required)-set(df.columns)
-    if missing: raise ValueError(f'필수 열 누락: {sorted(missing)}')
+# 2. 홈페이지 디자인
+st.markdown("""
+<style>
+.stApp {
+    background-color: #FFFFFF;
+    color: #222222;
+}
+[data-testid="stSidebar"] {
+    background-color: #F5F5F5;
+}
+h1, h2, h3 {
+    color: #B9102C !important;
+}
+[data-testid="stMetricValue"] {
+    color: #B9102C;
+}
+[data-testid="stMetric"] {
+    background-color: #F8F8F8;
+    padding: 20px;
+    border-radius: 12px;
+    border-top: 4px solid #B9102C;
+}
+</style>
+""", unsafe_allow_html=True)
+
+# 3. 분석 결과 불러오기
+def load_csv(name):
+    df = pd.read_csv(
+        RESULT / name,
+        encoding="utf-8-sig"
+    )
     return df
 
-def load_optional(filename, required=(), **kwargs):
-    path = HERE / filename
-    if not path.exists(): return None
-    try: return read_csv(path, required, **kwargs)
-    except Exception as e:
-        st.warning(f'{filename}: {e}')
-        return None
+season = load_csv("시즌별_승률.csv")
+opponent = load_csv("상대팀별_승률.csv")
+prediction = load_csv("상대팀별_승리확률.csv")
+actual = load_csv("2627시즌_실제경기_예측.csv")
+importance = load_csv("변수_중요도.csv")
+performance = load_csv("최종모델_성능.csv")
+win_stats = load_csv("승패별_경기지표.csv")
+home_away = load_csv("홈원정_승률.csv")
 
-def chart(names, values, suffix='', ceiling=None):
-    fig = go.Figure(go.Bar(x=names,y=values,marker_color=[RED,'#707987'],text=[f'{v:.2f}{suffix}' for v in values],textposition='outside',cliponaxis=False))
-    fig.update_layout(template='plotly_white',paper_bgcolor='white',plot_bgcolor='white',height=350,margin=dict(t=30,b=20),font_color='#20212a')
-    if ceiling: fig.update_yaxes(range=[0,ceiling])
-    st.plotly_chart(fig,use_container_width=True)
+# KBL 최신 경기 데이터 자동 수집
+@st.cache_data(ttl=300)
+def load_live_schedule():
 
-@st.cache_data(ttl=900, show_spinner=False)
-def get_news():
-    q=quote('안양 정관장 레드부스터스 농구 when:14d')
-    url=f'https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko'
-    req=Request(url,headers={'User-Agent':'Mozilla/5.0'})
-    with urlopen(req,timeout=8) as response:
-        root=ET.fromstring(response.read(2_000_000))
-    result=[]
-    for item in root.findall('./channel/item')[:12]:
-        link=item.findtext('link','')
-        if urlparse(link).scheme=='https':
-            result.append((item.findtext('title','기사'),link,item.findtext('pubDate',''),item.findtext('source','')))
-    return result
+    url = "https://api.kbl.or.kr/match/list"
 
-@st.cache_data(ttl=600, show_spinner=False)
-def live_schedule():
-    from sportsdataverse.basketball.kbl import kbl_schedule
-    d = kbl_schedule(season=2027, return_as_pandas=True)
-    d = d.loc[d['season_category_name'].eq('정규시즌')].copy()
-    home = d['home_team_code'].astype(str).str.zfill(2).eq('70')
-    away = d['away_team_code'].astype(str).str.zfill(2).eq('70')
-    d = d.loc[home | away].copy()
-    home = home.loc[d.index]
-    ended = d['is_ended'].astype(str).str.lower().isin(['1','1.0','true'])
-    hs = pd.to_numeric(d['home_score'], errors='coerce')
-    aws = pd.to_numeric(d['away_score'], errors='coerce')
-    ended = ended & hs.notna() & aws.notna()
-    own = hs.where(home, aws)
-    other = aws.where(home, hs)
-    result = pd.Series('예정', index=d.index)
-    result.loc[ended & (own > other)] = '승'
-    result.loc[ended & (own < other)] = '패'
-    result.loc[ended & (own == other)] = '결과 확인 필요'
-    scores = pd.Series('—', index=d.index)
-    scores.loc[ended] = own.loc[ended].astype(int).astype(str) + ' : ' + other.loc[ended].astype(int).astype(str)
-    out = pd.DataFrame({'날짜':pd.to_datetime(d['game_date']).dt.strftime('%Y-%m-%d'), '상대팀':d['away_team_name'].where(home,d['home_team_name']), '경기장':home.map({True:'홈',False:'원정'}), '스코어 (정관장 : 상대)':scores, '결과':result})
-    return out.sort_values('날짜').reset_index(drop=True)
+    headers = {
+        "accept": "application/json, text/plain, */*",
+        "channel": "WEB",
+        "lang": "ko",
+        "origin": "https://www.kbl.or.kr",
+        "referer": "https://www.kbl.or.kr/",
+        "teamcode": "XX",
+        "x-requested-with": "XMLHttpRequest",
+        "user-agent": "Mozilla/5.0"
+    }
 
-@st.cache_data(ttl=600, show_spinner=False)
-def live_standings():
-    from sportsdataverse.basketball.kbl import kbl_standings
-    d = kbl_standings(season=2027, return_as_pandas=True)
-    cols = {'rank':'순위','team_name':'팀','wins':'승','losses':'패','win_diff':'승차','conti_win':'연승','conti_loss':'연패'}
-    out = d[list(cols)].rename(columns=cols).copy()
-    out['승률'] = (100*out['승']/(out['승']+out['패']).replace(0,float('nan'))).round(1)
-    return out[['순위','팀','승','패','승률','승차','연승','연패']].sort_values('순위').reset_index(drop=True)
+    today = datetime.now(
+        timezone(timedelta(hours=9))
+    ).strftime("%Y%m%d")
 
-def live_or_csv(loader, filename, required):
+    params = {
+        "fromDate": "20261001",
+        "toDate": today,
+        "seasonCategory": "R",
+        "tcodeList": "all",
+        "seasonGrade": "1"
+    }
+
     try:
-        d = loader()
-        if d.empty: raise ValueError('조회 결과 없음')
-        st.caption('출처: KBL 공개 경기 기록 · 방문 시 조회, 10분 캐시')
-        return d
-    except Exception as e:
-        st.warning('KBL 자동 조회 실패. 기존 분석 기능은 계속 이용할 수 있습니다.')
-        with st.expander('조회 오류 상세'):
-            st.write(str(e))
-        d = load_optional(filename, required)
-        if d is not None: st.caption('백업 CSV 기준 · 최신 기록이 아닐 수 있습니다.')
-        return d
+        res = requests.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=15
+        )
 
+        res.raise_for_status()
+
+        data = pd.DataFrame(res.json())
+
+        data = data[
+            data["isEnded"].astype(str) == "1"
+        ].copy()
+
+        if data.empty:
+            raise ValueError("완료 경기 없음")
+
+        data["tcodeH"] = data["tcodeH"].astype(str).str.zfill(2)
+        data["tcodeA"] = data["tcodeA"].astype(str).str.zfill(2)
+
+        return data, "KBL API 연동 정상"
+
+    except Exception:
+
+        data = pd.read_csv(
+            BASE / "KBL_2627_경기일정.csv",
+            encoding="utf-8-sig",
+            dtype={"tcodeH": str, "tcodeA": str}
+        )
+
+        return data, "저장된 경기 데이터 사용"
+
+
+schedule, api_status = load_live_schedule()
+# 19. 최신 상세 경기 기록 자동 수집
+@st.cache_data(ttl=300)
+def load_live_records(schedule):
+
+    records = pd.read_csv(
+        BASE / "KBL_2627_상세기록.csv",
+        encoding="utf-8-sig",
+        dtype={"tcode": str, "gmkey": str}
+    )
+
+    saved_keys = set(records["gmkey"].astype(str))
+    current_keys = set(schedule["gmkey"].astype(str))
+
+    new_keys = sorted(current_keys - saved_keys)
+
+    headers = {
+        "accept": "application/json, text/plain, */*",
+        "channel": "WEB",
+        "lang": "ko",
+        "origin": "https://www.kbl.or.kr",
+        "referer": "https://www.kbl.or.kr/",
+        "teamcode": "XX",
+        "x-requested-with": "XMLHttpRequest",
+        "user-agent": "Mozilla/5.0"
+    }
+
+    new_records = []
+    failed = []
+
+    for gmkey in new_keys:
+
+        url = f"https://api.kbl.or.kr/match/{gmkey}/team-record"
+
+        try:
+
+            res = requests.get(
+                url,
+                headers=headers,
+                timeout=10
+            )
+
+            res.raise_for_status()
+
+            game = pd.json_normalize(res.json())
+
+            game.columns = game.columns.str.replace(
+                "records.", "", regex=False
+            )
+
+            if len(game) != 2 or "tcode" not in game.columns:
+                raise ValueError("상세 기록 미등록")
+
+            game["gmkey"] = gmkey
+
+            new_records.append(game)
+
+        except Exception:
+            failed.append(gmkey)
+
+    if new_records:
+
+        records = pd.concat(
+            [records] + new_records,
+            ignore_index=True
+        )
+
+    records["tcode"] = (
+        records["tcode"].astype(str).str.zfill(2)
+    )
+
+    records = records.drop_duplicates(
+        subset=["gmkey", "tcode"]
+    )
+
+    return records, len(new_records), len(failed)
+
+
+live_records, added_games, failed_games = load_live_records(
+    schedule
+)
+
+
+# 20. 최근 5경기 평균 자동 계산
+features = [
+    "efgRt",
+    "tovRt",
+    "orebRt",
+    "drebRt",
+    "offrtg",
+    "defrtg"
+]
+
+record_data = live_records.copy()
+
+game_info = schedule[
+    ["gmkey", "gameDate"]
+].copy()
+
+record_data["gmkey"] = record_data["gmkey"].astype(str)
+game_info["gmkey"] = game_info["gmkey"].astype(str)
+
+record_data = record_data.merge(
+    game_info.drop_duplicates("gmkey"),
+    on="gmkey",
+    how="inner"
+)
+
+record_data["gameDate"] = pd.to_datetime(
+    record_data["gameDate"].astype(str),
+    format="%Y%m%d",
+    errors="coerce"
+)
+
+for col in features:
+
+    record_data[col] = pd.to_numeric(
+        record_data[col],
+        errors="coerce"
+    )
+
+record_data = record_data.dropna(
+    subset=["gameDate"] + features
+)
+
+recent_games = (
+    record_data
+    .sort_values(["gameDate", "gmkey"])
+    .groupby("tcode")
+    .tail(5)
+)
+
+recent_avg = (
+    recent_games
+    .groupby("tcode")[features]
+    .mean()
+)
+
+
+# 21. XGBoost 승리 확률 자동 계산
+import joblib
+
+@st.cache_resource
+def load_model():
+
+    model = joblib.load(
+        RESULT / "KBL_XGBoost.pkl"
+    )
+
+    input_cols = joblib.load(
+        RESULT / "입력변수.pkl"
+    )
+
+    return model, input_cols
+
+
+final_model, input_cols = load_model()
+
+team_names = {
+    "55": "서울 SK",
+    "50": "창원 LG",
+    "16": "원주 DB",
+    "06": "수원 KT",
+    "60": "부산 KCC",
+    "10": "울산 현대모비스",
+    "64": "대구 한국가스공사",
+    "66": "고양 소노",
+    "35": "서울 삼성"
+}
+
+live_predictions = []
+
+game_counts = recent_games.groupby("tcode").size()
+
+for code, team in team_names.items():
+
+    if "70" not in recent_avg.index:
+        continue
+
+    if code not in recent_avg.index:
+        continue
+
+    if game_counts.get("70", 0) < 5:
+        continue
+
+    if game_counts.get(code, 0) < 5:
+        continue
+
+    for location in ["홈", "원정"]:
+
+        diff = recent_avg.loc["70"] - recent_avg.loc[code]
+
+        if location == "원정":
+            diff = -diff
+
+        X = pd.DataFrame(
+            [diff.values],
+            columns=[f"diff_{col}" for col in features]
+        )
+
+        X = X[input_cols]
+
+        prob = float(
+            final_model.predict_proba(X)[0, 1]
+        )
+
+        if location == "원정":
+            prob = 1 - prob
+
+        live_predictions.append({
+
+            "상대팀": team,
+
+            "경기장": location,
+
+            "승리확률(%)": round(prob * 100, 2),
+
+            "패배확률(%)": round((1 - prob) * 100, 2),
+
+            "예측승패": "승리" if prob >= 0.5 else "패배"
+
+        })
+
+prediction_live = pd.DataFrame(live_predictions)
+
+
+# 22. 정관장 다음 경기 일정 조회
+@st.cache_data(ttl=300)
+def load_next_games():
+
+    now = datetime.now(
+        timezone(timedelta(hours=9))
+    )
+
+    url = "https://api.kbl.or.kr/match/list"
+
+    headers = {
+        "accept": "application/json, text/plain, */*",
+        "channel": "WEB",
+        "lang": "ko",
+        "origin": "https://www.kbl.or.kr",
+        "referer": "https://www.kbl.or.kr/",
+        "teamcode": "XX",
+        "x-requested-with": "XMLHttpRequest",
+        "user-agent": "Mozilla/5.0"
+    }
+
+    params = {
+        "fromDate": now.strftime("%Y%m%d"),
+        "toDate": (
+            now + timedelta(days=30)
+        ).strftime("%Y%m%d"),
+        "seasonCategory": "R",
+        "tcodeList": "all",
+        "seasonGrade": "1"
+    }
+
+    try:
+
+        res = requests.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=15
+        )
+
+        res.raise_for_status()
+
+        games = pd.DataFrame(res.json())
+
+        games["tcodeH"] = (
+            games["tcodeH"].astype(str).str.zfill(2)
+        )
+
+        games["tcodeA"] = (
+            games["tcodeA"].astype(str).str.zfill(2)
+        )
+
+        games = games[
+            (
+                (games["tcodeH"] == "70") |
+                (games["tcodeA"] == "70")
+            ) &
+            (games["isEnded"].astype(str) == "0")
+        ]
+
+        return games.sort_values("gameDate")
+
+    except Exception:
+
+        return pd.DataFrame()
+
+
+next_games = load_next_games()
+
+
+# 23. 실제 경기 예측 자동 검증
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    roc_auc_score
+)
+
+validation_data = record_data.copy()
+
+validation_data = validation_data.sort_values(
+    ["gameDate", "gmkey"]
+)
+
+for col in features:
+
+    validation_data[f"last5_{col}"] = (
+        validation_data.groupby("tcode")[col]
+        .transform(
+            lambda x: x.shift(1).rolling(5).mean()
+        )
+    )
+
+validation_results = []
+
+anyang_schedule = schedule[
+    (schedule["tcodeH"] == "70") |
+    (schedule["tcodeA"] == "70")
+].copy()
+
+for _, game in anyang_schedule.iterrows():
+
+    gmkey = str(game["gmkey"])
+
+    match = validation_data[
+        validation_data["gmkey"] == gmkey
+    ]
+
+    if len(match) != 2:
+        continue
+
+    home = match[
+        match["tcode"] == game["tcodeH"]
+    ]
+
+    away = match[
+        match["tcode"] == game["tcodeA"]
+    ]
+
+    if home.empty or away.empty:
+        continue
+
+    values = {}
+
+    for col in features:
+
+        values[f"diff_{col}"] = (
+            home.iloc[0][f"last5_{col}"] -
+            away.iloc[0][f"last5_{col}"]
+        )
+
+    X = pd.DataFrame([values])[input_cols]
+
+    if X.isna().any().any():
+        continue
+
+    prob = float(
+        final_model.predict_proba(X)[0, 1]
+    )
+
+    is_home = game["tcodeH"] == "70"
+
+    if is_home:
+
+        actual_win = int(
+            game["scoreH"] > game["scoreA"]
+        )
+
+        opponent_code = game["tcodeA"]
+
+    else:
+
+        prob = 1 - prob
+
+        actual_win = int(
+            game["scoreA"] > game["scoreH"]
+        )
+
+        opponent_code = game["tcodeH"]
+
+    pred_win = int(prob >= 0.5)
+
+    validation_results.append({
+
+        "경기날짜": game["gameDate"],
+
+        "상대팀": team_names.get(
+            opponent_code, opponent_code
+        ),
+
+        "경기장": "홈" if is_home else "원정",
+
+        "정관장_승리확률": round(prob * 100, 2),
+
+        "실제승패": "승리" if actual_win else "패배",
+
+        "예측승패": "승리" if pred_win else "패배",
+
+        "예측결과": (
+            "적중" if actual_win == pred_win
+            else "실패"
+        ),
+
+        "actual_win": actual_win,
+        "pred_win": pred_win,
+        "probability": prob
+
+    })
+
+actual_live = pd.DataFrame(validation_results)
+
+live_accuracy = None
+live_f1 = None
+live_auc = None
+
+if not actual_live.empty:
+
+    live_accuracy = accuracy_score(
+        actual_live["actual_win"],
+        actual_live["pred_win"]
+    )
+
+    live_f1 = f1_score(
+        actual_live["actual_win"],
+        actual_live["pred_win"],
+        zero_division=0
+    )
+
+    if actual_live["actual_win"].nunique() == 2:
+
+        live_auc = roc_auc_score(
+            actual_live["actual_win"],
+            actual_live["probability"]
+        )
+
+
+# 24. 데이터 수집 및 모델 운영 상태
+with st.sidebar.expander(
+    "데이터 시스템 운영 현황",
+    expanded=False
+):
+
+    st.markdown("**데이터 수집 상태**")
+
+    if api_status == "KBL API 연동 정상":
+        st.success("KBL API 연결 정상")
+    else:
+        st.warning("저장된 데이터 사용 중")
+
+    st.caption(
+        f"전체 수집 경기: {540 + len(schedule)}경기"
+    )
+
+    st.caption(
+        f"현 시즌 상세 기록: "
+        f"{live_records['gmkey'].nunique()}경기"
+    )
+
+    st.caption(f"추가 수집: {added_games}경기")
+    st.caption(f"수집 실패: {failed_games}경기")
+
+    st.divider()
+
+    st.markdown("**자동 분석 상태**")
+
+    st.caption(
+        f"최근 5경기 분석: {len(recent_avg)}개 구단"
+    )
+
+    st.caption(
+        f"승패 예측: {len(prediction_live)}개 대진"
+    )
+
+    st.caption(
+        f"향후 30일 경기: {len(next_games)}경기"
+    )
+
+    st.divider()
+
+    st.markdown("**현 시즌 모델 검증**")
+
+    st.caption(
+        f"검증 경기: {len(actual_live)}경기"
+    )
+
+    if live_accuracy is not None:
+        st.caption(f"정확도: {live_accuracy:.2%}")
+
+    if live_f1 is not None:
+        st.caption(f"F1-score: {live_f1:.4f}")
+
+    if live_auc is not None:
+        st.caption(f"ROC-AUC: {live_auc:.4f}")
+
+    if failed_games > 0:
+        st.warning("일부 최신 경기 기록 수집 실패")
+
+    st.caption("자동 갱신 주기: 5분")
+    
+
+
+# 4. 불필요한 인덱스 제거
+def clean(df):
+    return df.loc[
+        :, ~df.columns.str.startswith("Unnamed")
+    ]
+
+prediction = clean(prediction)
+actual = clean(actual)
+importance = clean(importance)
+performance = clean(performance)
+
+# 5. 사이드바
 with st.sidebar:
-    st.title('🏀 KBL INSIGHT')
-    st.caption('RED BOOSTERS · 비공식 팬 분석 프로젝트')
-    page=st.radio('메뉴',['홈','경기 일정','팀 순위','선수 기록','승리 확률','최근 경기력','모델 검증','뉴스 · SNS'])
-    with st.expander('분석 데이터 연결'):
-        p_upload=st.file_uploader('승리 확률 CSV',type='csv',key='p')
-        r_upload=st.file_uploader('최근 5경기 CSV',type='csv',key='r')
-        st.caption('업로드하지 않으면 app.py 옆의 기존 CSV를 읽습니다.')
-    st.markdown('[구단 공식 홈페이지](https://kgc.kbl.or.kr/)')
 
-st.markdown('<div class="hero"><small>ANYANG JUNG KWAN JANG · 2026–2027</small><h1>RED BOOSTERS</h1><p>KBL INSIGHT · 경기와 데이터를 함께 보는 정관장 분석 플랫폼</p></div>',unsafe_allow_html=True)
+    if (BASE / "emblem.png").exists():
+        st.image(str(BASE / "emblem.png"), width=180)
 
-if page=='홈':
-    a,b=st.columns([3,1])
-    with a:
-        st.header('안양 정관장 레드부스터스')
-        st.write('경기 일정, 순위, 선수 기록과 자체 승리 예측을 한 곳에서 확인하세요.')
-        st.caption('공식 구단 서비스가 아닌 학생 연구·포트폴리오입니다.')
-        st.link_button('구단 공식 홈페이지',OFFICIAL)
-    with b:
-        for name in ['emblem.png','mascot.png']:
-            if (HERE/name).exists(): st.image(str(HERE/name),use_container_width=True)
-        if not (HERE/'mascot.png').exists():
-            st.markdown('🏀 **마스코트 · 레드부**')
-            st.markdown('[공식 구단 디자인 확인](https://kgc.kbl.or.kr/team/emblem)')
-            st.caption('사용 허가를 받은 mascot.png 및 emblem.png를 app.py 옆에 두면 표시됩니다.')
-    rank=live_or_csv(live_standings,'standings.csv',['팀','순위','승','패'])
-    if rank is not None:
-        r=rank[rank['팀'].astype(str).str.contains('정관장')]
-        if not r.empty:
-            r=r.iloc[0]; c=st.columns(4)
-            c[0].metric('순위',r['순위']); c[1].metric('승',r['승']); c[2].metric('패',r['패'])
-            total = float(r['승']) + float(r['패'])
-            c[3].metric('승률', f"{100*float(r['승'])/total:.1f}%" if total else '—')
-    else: st.info('시즌 순위와 성적은 공식 홈페이지 또는 팀 기록 페이지에서 확인할 수 있습니다.')
-    st.link_button('팀 기록 · 일정 · 선수 스탯',STATS)
+    st.title("KBL INSIGHT")
+    st.caption("안양 정관장 레드부스터스")
 
-elif page=='경기 일정':
-    st.header('경기 일정 및 결과')
-    d=live_or_csv(live_schedule,'schedule.csv',['날짜','상대팀','경기장'])
-    if d is not None:
-        if '결과' in d:
-            choice=st.radio('경기 구분',['전체','종료 경기','예정 경기'],horizontal=True)
-            if choice=='종료 경기': d=d[d['결과'].isin(['승','패'])]
-            elif choice=='예정 경기': d=d[d['결과'].eq('예정')]
-        st.dataframe(d,hide_index=True,use_container_width=True)
-    else: st.info('일정 CSV가 아직 연결되지 않았습니다.')
-    st.link_button('구단 공식 경기 일정 확인',OFFICIAL)
-    st.link_button('전체 일정 및 결과 확인',STATS)
+    menu = st.radio(
+        "메뉴",
+        [
+            "홈",
+            "경기 일정 및 결과",
+            "구단 순위",
+            "선수단",
+            "코칭스태프",
+            "팀 경기력 분석",
+            "상대팀 전적",
+            "승패 예측",
+            "실제 경기 예측 검증",
+            "모델 성능 분석",
+            "구단 소식"
+        ]
+    )
 
-elif page=='팀 순위':
-    st.header('KBL 팀 순위')
-    d=live_or_csv(live_standings,'standings.csv',['팀','순위','승','패'])
-    if d is not None:
-        st.dataframe(d.sort_values('순위').style.apply(lambda r: ['background-color: #ffe6eb; color: #851024; font-weight: bold' if '정관장' in str(r['팀']) else '' for _ in r],axis=1),hide_index=True,use_container_width=True)
-    else: st.info('순위 CSV가 아직 연결되지 않았습니다.')
-    st.link_button('KBL 공식 홈페이지', 'https://www.kbl.or.kr/')
-    st.link_button('팀 순위 확인',STATS)
+    st.divider()
 
-elif page=='선수 기록':
-    st.header('선수 개인 스탯')
-    d=load_optional('players.csv',['선수','득점','리바운드','어시스트'])
-    if d is not None and not d.empty:
-        st.dataframe(d,hide_index=True,use_container_width=True)
-        names=st.multiselect('비교할 선수',d['선수'].dropna().unique().tolist(),max_selections=2)
-        metric=st.selectbox('비교 지표',[x for x in ['득점','리바운드','어시스트','스틸','블록','야투율'] if x in d])
-        if names:
-            s=d[d['선수'].isin(names)].copy(); s[metric]=pd.to_numeric(s[metric],errors='coerce'); s=s.dropna(subset=[metric]);
-            if not s.empty: chart(s['선수'].tolist(),s[metric].tolist())
-        st.caption('players.csv에 입력된 기록 기준 · 평균/누적 단위는 원본 자료에서 확인하세요.')
-    else: st.info('선수 기록 CSV가 아직 연결되지 않았습니다. 아래 링크에서 현재 선수별 기록을 확인할 수 있습니다.')
-    st.link_button('정관장 선수별 기록 확인',STATS)
-    st.link_button('공식 선수단 확인',OFFICIAL)
+    if (BASE / "mascot.png").exists():
+        st.image(str(BASE / "mascot.png"), width=150)
 
-elif page=='승리 확률':
-    st.header('상대별 승리 확률')
-    st.caption('기존 모델 · 2026-11-19 종료 경기 기준 고정 스냅샷')
-    st.warning('연구용 추정치이며 실제 승리 확률로 단정할 수 없습니다.')
-    source=p_upload if p_upload is not None else PRED_FILE
-    try:
-        d=read_csv(source,['상대팀','경기장','상대전적_RF','최근5경기_LR'])
-        if d.empty: raise ValueError('빈 CSV입니다.')
-        a,b=st.columns(2); opp=a.selectbox('상대팀',d['상대팀'].dropna().unique()); venue=b.radio('경기장',['홈','원정'],horizontal=True)
-        sub=d[(d['상대팀']==opp)&(d['경기장']==venue)]
-        if not sub.empty:
-            r=sub.iloc[0]; p=float(r['상대전적_RF']); q=float(r['최근5경기_LR']); c=st.columns(3)
-            c[0].metric('상대 전적 RF',f'{p:.2f}%'); c[1].metric('최근 5경기 LR',f'{q:.2f}%'); c[2].metric('모델 차이',f'{abs(p-q):.2f}%p')
-            chart(['상대 전적 RF','최근 5경기 LR'],[p,q],'%',110)
-        else: st.info('선택한 대진의 예측값이 없습니다.')
-        st.dataframe(d,hide_index=True,use_container_width=True)
-        st.download_button('CSV 다운로드',d.to_csv(index=False).encode('utf-8-sig'),'kbl_predictions.csv')
-    except Exception as e: st.warning(f'예측 CSV 연결 필요: {e}')
+    st.caption("통계데이터사이언스 캡스톤디자인")
 
-elif page=='최근 경기력':
-    st.header('최근 5경기 전력 비교')
-    st.caption('기존 CSV · 2026-11-19 기준 스냅샷')
-    try:
-        d=read_csv(r_upload if r_upload is not None else RECENT_FILE,['team_code'],dtype={'team_code':str})
-        d['team_code']=d['team_code'].str.zfill(2); d=d.set_index('team_code')
-        opp=st.selectbox('상대팀',[x for x in TEAM_CODES if x!='안양 정관장'])
-        code=TEAM_CODES[opp]; cols=[x for x in METRICS if x in d]
-        if not cols or code not in d.index or '70' not in d.index: raise ValueError('비교할 팀 또는 지표가 없습니다.')
-        comp=pd.DataFrame({'지표':[METRICS[x] for x in cols],'정관장':[float(d.loc['70',x]) for x in cols],opp:[float(d.loc[code,x]) for x in cols]})
-        st.dataframe(comp.round(2),hide_index=True,use_container_width=True)
-        m=st.selectbox('지표',comp['지표']); r=comp[comp['지표']==m].iloc[0]; chart(['정관장',opp],[r['정관장'],r[opp]])
-        st.caption('DEFRTG 및 TOV%는 낮을수록 유리합니다. 설명 통계이며 인과관계는 아닙니다.')
-    except Exception as e: st.warning(f'최근 경기력 CSV 연결 필요: {e}')
+    if api_status == "KBL API 연동 정상":
+        st.success("KBL API 연결 정상")
+    else:
+        st.warning("저장된 경기 데이터 사용")
 
-elif page=='모델 검증':
-    st.header('모델 검증')
-    st.caption('기존 연구 결과 · 2026-27시즌 정관장 10경기(8승 2패)')
-    d=pd.DataFrame([['상대 전적','Logistic',.80,.1875,.6196],['상대 전적','Random Forest',.70,.625,.543],['최근 5경기 (정관장)','Logistic',.60,.125,.7281],['최근 5경기 (정관장)','Random Forest',.70,.4375,.6194],['최근 5경기 (전체 리그)','Logistic',.30,.125,.7643]],columns=['정보 구성','알고리즘','Accuracy','ROC-AUC','Log Loss'])
-    st.dataframe(d,hide_index=True,use_container_width=True)
-    st.warning('항상 승리 예측 기준선도 정확도 80%입니다. 표본이 작아 일반화 성능은 제한적입니다.')
-    st.write('2024-25→2025-26 전체 리그 로지스틱: 정확도 60.66%, ROC-AUC 0.5989.')
-    updated=load_optional('model_results.csv',['모델','F1','ROC_AUC'])
-    if updated is not None: st.subheader('개선 모델 평가'); st.dataframe(updated,hide_index=True,use_container_width=True)
-    else: st.info('추가 모델 및 F1 평가 결과는 새 모델 학습 후 연결 예정입니다.')
+    st.caption("데이터 캐시 주기: 5분")
+# 6. 상단 제목
+st.html("""
+<div style="background:linear-gradient(120deg,#90001F,#D70029,#181818);
+padding:45px 35px;border-radius:18px;margin-bottom:25px;">
 
-else:
-    st.header('정관장 뉴스 · SNS')
-    a,b,c=st.columns(3)
-    a.link_button('Instagram','https://www.instagram.com/red_boosters/')
-    b.link_button('YouTube','https://www.youtube.com/channel/UCbWGo9Q8CoBVqIk-Z99YZfA')
-    c.link_button('공식 홈페이지',OFFICIAL)
-    st.subheader('관련 뉴스')
-    st.caption('Google 뉴스 RSS · 최근 14일 검색 · 15분 캐시 · 기사 원문은 외부 사이트에서 열립니다.')
-    if st.button('뉴스 새로고침'): get_news.clear()
-    try:
-        news=get_news()
-        for title,link,date,source in news:
-            st.write(title); st.caption(f'{source} · {date}'); st.link_button('기사 보기',link); st.divider()
-        if not news: st.info('검색 결과가 없습니다.')
-    except Exception as e: st.warning('뉴스 자동 조회에 실패했습니다. 아래 검색 링크를 이용하세요.')
-    st.link_button('뉴스 검색','https://news.google.com/search?q='+quote('안양 정관장 레드부스터스 농구')+'&hl=ko&gl=KR&ceid=KR:ko')
+<p style="color:white;letter-spacing:4px;">
+2026-2027 KBL SEASON
+</p>
+
+<h1 style="color:white !important;font-size:38px;">
+안양 정관장 레드부스터스
+</h1>
+
+<p style="color:white;font-size:20px;">
+ANYANG JUNG KWAN JANG RED BOOSTERS
+</p>
+
+<p style="color:#EEEEEE;">
+BASKETBALL DATA & ANALYTICS
+</p>
+
+</div>
+""")
 
 st.divider()
-st.caption('KBL 공개 기록 기반 학생 연구 · 비공식 서비스 · 외부 기록 및 콘텐츠의 권리는 각 제공자에게 있습니다.')
+
+
+# 7. 정관장 경기 추출
+anyang = schedule[
+    (schedule["tcodeH"] == "70") |
+    (schedule["tcodeA"] == "70")
+].copy()
+
+anyang["승리"] = (
+    ((anyang["tcodeH"] == "70") &
+     (anyang["scoreH"] > anyang["scoreA"])) |
+    ((anyang["tcodeA"] == "70") &
+     (anyang["scoreA"] > anyang["scoreH"]))
+)
+
+# 8. 홈 화면
+if menu == "홈":
+
+    st.header("정관장 데이터 분석 센터")
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("전체 수집 경기", 540 + len(schedule))
+    c2.metric("모델 학습 경기", "487경기")
+    c3.metric("과거 정관장 분석 경기", "108경기")
+    c4.metric("최종 모델", "XGBoost")
+
+    st.divider()
+
+    st.subheader("NEXT MATCH | 다음 경기")
+
+    if not next_games.empty:
+
+        game = next_games.iloc[0]
+
+        is_home = game["tcodeH"] == "70"
+
+        location = "홈" if is_home else "원정"
+
+        opponent_code = (
+            game["tcodeA"] if is_home
+            else game["tcodeH"]
+        )
+
+        opponent_name = team_names.get(
+            opponent_code, "상대팀"
+        )
+
+        match_date = pd.to_datetime(
+            str(game["gameDate"]),
+            format="%Y%m%d"
+        ).strftime("%Y년 %m월 %d일")
+
+        st.markdown(
+            f"### 안양 정관장 VS {opponent_name}"
+        )
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric("경기 날짜", match_date)
+        c2.metric("홈·원정", location)
+        c3.metric("경기장", game["stadiumname"])
+
+        if not prediction_live.empty:
+
+            pred = prediction_live[
+                (prediction_live["상대팀"] == opponent_name) &
+                (prediction_live["경기장"] == location)
+            ]
+
+            if not pred.empty:
+
+                win = float(
+                    pred.iloc[0]["승리확률(%)"]
+                )
+
+                lose = 100 - win
+
+                c1, c2 = st.columns(2)
+
+                c1.metric(
+                    "정관장 예상 승리 확률",
+                    f"{win:.2f}%"
+                )
+
+                c2.metric(
+                    "정관장 예상 패배 확률",
+                    f"{lose:.2f}%"
+                )
+
+                st.progress(win / 100)
+
+                st.caption(
+                    "최근 5경기 기반 XGBoost 예측"
+                )
+
+    else:
+        st.info("조회 가능한 다음 경기 일정이 없습니다.")
+
+    st.divider()
+
+    st.subheader("2026-27 시즌 정관장 현황")
+
+    games = len(anyang)
+    wins = int(anyang["승리"].sum())
+    losses = games - wins
+    rate = wins / games * 100 if games else 0
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("경기 수", games)
+    c2.metric("승리", wins)
+    c3.metric("패배", losses)
+    c4.metric("승률", f"{rate:.2f}%")
+
+    st.divider()
+
+    c1, c2 = st.columns([3, 1])
+
+    with c1:
+
+        st.subheader("시즌별 승률")
+
+        st.bar_chart(
+            season.set_index("season")["mean"],
+            color="#B9102C"
+        )
+
+    with c2:
+
+        if (BASE / "mascot.png").exists():
+            st.image(str(BASE / "mascot.png"))
+
+    st.info(
+        "KBL 경기 데이터와 XGBoost를 활용한 "
+        "정관장 경기력 분석 및 승패 예측 시스템"
+    )
+
+
+# 9. 경기 일정 및 결과
+elif menu == "경기 일정 및 결과":
+
+    st.header("2026-27 시즌 경기 결과")
+
+    target = st.radio(
+        "조회 범위",
+        ["정관장 경기", "전체 리그"],
+        horizontal=True
+    )
+
+    data = anyang if target == "정관장 경기" else schedule
+
+    data = data[
+        [
+            "gameDate", "tnameH", "scoreH",
+            "scoreA", "tnameA", "stadiumname"
+        ]
+    ].copy()
+
+    data.columns = [
+        "경기날짜", "홈팀", "홈팀 점수",
+        "원정팀 점수", "원정팀", "경기장"
+    ]
+
+    st.dataframe(
+        data.sort_values("경기날짜", ascending=False),
+        use_container_width=True,
+        hide_index=True
+    )
+
+# 10. 구단 순위
+elif menu == "구단 순위":
+
+    st.header("2026-27 시즌 구단 순위")
+
+    home = schedule[
+        ["tnameH", "scoreH", "scoreA"]
+    ].copy()
+
+    home["승리"] = home["scoreH"] > home["scoreA"]
+    home = home.rename(columns={"tnameH": "구단"})
+
+    away = schedule[
+        ["tnameA", "scoreH", "scoreA"]
+    ].copy()
+
+    away["승리"] = away["scoreA"] > away["scoreH"]
+    away = away.rename(columns={"tnameA": "구단"})
+
+    teams = pd.concat([home, away])
+
+    ranking = teams.groupby("구단")["승리"].agg(
+        경기수="count",
+        승리="sum"
+    ).reset_index()
+
+    ranking["패배"] = ranking["경기수"] - ranking["승리"]
+
+    ranking["승률(%)"] = (
+        ranking["승리"] / ranking["경기수"] * 100
+    ).round(2)
+
+    ranking = ranking.sort_values(
+        "승률(%)", ascending=False
+    ).reset_index(drop=True)
+
+    ranking.insert(0, "순위", range(1, len(ranking) + 1))
+
+    st.dataframe(
+        ranking,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.bar_chart(
+        ranking.set_index("구단")["승률(%)"],
+        color="#B9102C"
+    )
+
+    st.caption("저장된 경기 결과 기반 승률순이며 공식 동률 처리 기준은 미반영")
+
+# 11. 팀 경기력 분석
+elif menu == "팀 경기력 분석":
+
+    st.header("정관장 경기력 분석")
+
+    st.subheader("시즌별 승률")
+    st.bar_chart(
+        season.set_index("season")["mean"],
+        color="#B9102C"
+    )
+
+    st.subheader("홈·원정 경기 성적")
+    st.dataframe(
+        home_away,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.subheader("승리 경기와 패배 경기 지표 비교")
+    st.dataframe(
+        win_stats,
+        use_container_width=True,
+        hide_index=True
+    )
+# 선수단 소개
+elif menu == "선수단":
+
+    st.header("2026-27 시즌 선수단")
+    st.caption("ANYANG RED BOOSTERS PLAYERS")
+
+    players = {
+        "가드": [
+            "김진영", "김세창", "한재혁",
+            "박정웅", "변준형", "박지훈",
+            "아반도", "문유현"
+        ],
+        "포워드": [
+            "표승빈", "허일영", "주현우",
+            "이대헌", "김준형", "한승희"
+        ],
+        "센터": [
+            "박찬호", "김종규", "존 무니"
+        ]
+    }
+
+    for position, names in players.items():
+
+        st.subheader(position)
+
+        cols = st.columns(4)
+
+        for i, name in enumerate(names):
+
+            with cols[i % 4]:
+
+                with st.container(border=True):
+
+                    photo = BASE / "players" / f"{name}.png"
+
+                    if photo.exists():
+                        st.image(
+                            str(photo),
+                            use_container_width=True
+                        )
+                    else:
+                        st.caption("프로필 사진 준비 중")
+
+                    st.subheader(name)
+                    st.caption(position)
+
+    st.link_button(
+        "공식 선수단 정보 확인",
+        "https://kgc.kbl.or.kr/"
+    )
+
+
+# 코칭스태프 소개
+elif menu == "코칭스태프":
+
+    st.header("코칭스태프")
+    st.caption("RED BOOSTERS COACHING STAFF")
+
+    coaches = [
+        ("유도훈", "감독"),
+        ("최승태", "수석코치"),
+        ("양희종", "코치"),
+        ("변영재", "스카우팅 코치")
+    ]
+
+    cols = st.columns(4)
+
+    for i, (name, role) in enumerate(coaches):
+
+        with cols[i]:
+
+            with st.container(border=True):
+
+                photo = BASE / "players" / f"{name}.png"
+
+                if photo.exists():
+                    st.image(
+                        str(photo),
+                        use_container_width=True
+                    )
+                else:
+                    st.caption("프로필 사진 준비 중")
+
+                st.subheader(name)
+                st.caption(role)
+
+
+# 12. 상대팀 전적
+elif menu == "상대팀 전적":
+
+    st.header("상대팀별 역대 승률")
+
+    st.bar_chart(
+        opponent.set_index("opponent")["win_rate"],
+        color="#B9102C"
+    )
+
+    st.dataframe(
+        opponent,
+        use_container_width=True,
+        hide_index=True
+    )
+
+# 13. 승패 예측
+elif menu == "승패 예측":
+
+    st.header("XGBoost 기반 승패 예측")
+
+    st.caption("각 구단의 최근 5경기 경기력 반영")
+
+    if prediction_live.empty:
+
+        st.warning("예측에 필요한 경기 기록이 부족합니다.")
+
+    else:
+
+        team = st.selectbox(
+            "상대팀 선택",
+            prediction_live["상대팀"].unique()
+        )
+
+        location = st.radio(
+            "경기 장소",
+            ["홈", "원정"],
+            horizontal=True
+        )
+
+        selected = prediction_live[
+            (prediction_live["상대팀"] == team) &
+            (prediction_live["경기장"] == location)
+        ].iloc[0]
+
+        win = float(selected["승리확률(%)"])
+        lose = float(selected["패배확률(%)"])
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric("정관장 승리 확률", f"{win:.2f}%")
+        c2.metric("정관장 패배 확률", f"{lose:.2f}%")
+        c3.metric("예측 결과", selected["예측승패"])
+
+        st.progress(win / 100)
+
+        st.divider()
+
+        st.subheader("상대 구단별 홈·원정 승리 확률")
+
+        chart = prediction_live.pivot(
+            index="상대팀",
+            columns="경기장",
+            values="승리확률(%)"
+        )
+
+        st.bar_chart(
+            chart,
+            color=["#B9102C", "#333333"]
+        )
+
+        st.subheader("전체 18개 대진 예측 결과")
+
+        st.dataframe(
+            prediction_live,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.caption(
+            "최근 반영 경기 날짜: "
+            + record_data["gameDate"].max().strftime(
+                "%Y-%m-%d"
+            )
+        )
+
+        if failed_games > 0:
+            st.warning("일부 최신 경기 기록이 반영되지 않았습니다.")
+
+        st.info(
+            "새로운 경기 기록이 수집되면 "
+            "승리 확률도 자동으로 재계산됩니다."
+        )
+
+        st.caption(
+            "예측 확률은 실제 경기 결과를 보장하지 않습니다."
+        )
+
+
+# 14. 실제 경기 예측 검증
+elif menu == "실제 경기 예측 검증":
+
+    st.header("2026-27 시즌 실제 경기 예측 검증")
+
+    st.caption(
+        "경기 이전 최근 5경기 기록을 활용한 자동 검증"
+    )
+
+    if actual_live.empty:
+
+        st.warning("검증 가능한 경기 기록이 부족합니다.")
+
+    else:
+
+        total = len(actual_live)
+
+        correct = (
+            actual_live["예측결과"] == "적중"
+        ).sum()
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric("검증 경기", f"{total}경기")
+        c2.metric("예측 적중", f"{correct}경기")
+        c3.metric("예측 실패", f"{total-correct}경기")
+
+        st.divider()
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric(
+            "Accuracy",
+            f"{live_accuracy:.2%}"
+        )
+
+        c2.metric(
+            "F1-score",
+            f"{live_f1:.4f}"
+        )
+
+        c3.metric(
+            "ROC-AUC",
+            f"{live_auc:.4f}"
+            if live_auc is not None else "산출 불가"
+        )
+
+        st.subheader("예측 적중 및 실패")
+
+        result_chart = (
+            actual_live["예측결과"].value_counts()
+        )
+
+        st.bar_chart(
+            result_chart,
+            color="#B9102C"
+        )
+
+        st.subheader("경기별 예측 검증 결과")
+
+        display_data = actual_live.drop(
+            columns=[
+                "actual_win",
+                "pred_win",
+                "probability"
+            ]
+        )
+
+        st.dataframe(
+            display_data.sort_values(
+                "경기날짜",
+                ascending=False
+            ),
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.info(
+            "경기 이전 기록만 사용하여 "
+            "과거 경기의 예측을 재현한 결과입니다."
+        )
+
+        st.caption(
+            "새로운 경기 기록이 수집되면 "
+            "검증 결과와 평가지표도 자동으로 갱신됩니다."
+        )
+
+# 15. 모델 성능 분석
+elif menu == "모델 성능 분석":
+
+    st.header("머신러닝 모델 성능 분석")
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric("교차검증 평균 정확도", "57.50%")
+    c2.metric("평균 F1-score", "0.6504")
+    c3.metric("평균 ROC-AUC", "0.5917")
+
+    st.subheader("모델별 성능 비교")
+
+    st.dataframe(
+        performance.round(4),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.subheader("XGBoost 변수 중요도")
+
+    st.bar_chart(
+        importance.set_index("변수")["중요도"],
+        color="#B9102C"
+    )
+
+    st.caption("기존 학습 모델의 변수 중요도 분석 결과")
+
+    st.warning(
+        "모델의 예측 성능에는 한계가 있으며 "
+        "실제 경기 결과를 보장하지 않습니다."
+    )
+
+# 16. 구단 소식
+elif menu == "구단 소식":
+
+    st.header("정관장 구단 소식")
+
+    st.link_button(
+        "KBL 공식 홈페이지",
+        "https://www.kbl.or.kr/"
+    )
+
+    st.link_button(
+        "안양 정관장 최신 뉴스",
+        "https://search.naver.com/search.naver?where=news&query=안양+정관장+농구"
+    )
+
+# 17. 하단 정보
+st.divider()
+
+st.caption(
+    "KBL INSIGHT | 통계데이터사이언스 캡스톤디자인 "
+    "| 비공식 데이터 분석 프로젝트"
+)
+# 18. 5분마다 홈페이지 자동 갱신
+@st.fragment(run_every="5m")
+def auto_refresh():
+
+    now = datetime.now(timezone(timedelta(hours=9)))
+
+    if "last_refresh" not in st.session_state:
+        st.session_state["last_refresh"] = now
+
+    elapsed = (
+        now - st.session_state["last_refresh"]
+    ).total_seconds()
+
+    if elapsed >= 300:
+        st.session_state["last_refresh"] = now
+        load_live_schedule.clear()
+        st.rerun()
+
+    st.caption(
+        "최근 자동 갱신 기준: "
+        + st.session_state["last_refresh"].strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    )
+
+auto_refresh()
+
+
+
+
